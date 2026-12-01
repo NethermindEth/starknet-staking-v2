@@ -57,8 +57,8 @@ func LoadEnv(t *testing.T) (EnvVariable, error) {
 type MockRPC struct {
 	// Results by method name. `starknet_specVersion` and `starknet_chainId` (Sepolia)
 	// are answered by default, since creating an `rpc.Provider` requires them, and so
-	// are `starknet_blockHashAndNumber` (block 100) and `starknet_syncing` (synced),
-	// since the validator waits for the node to sync and then watches it
+	// is `starknet_blockHashAndNumber` (block 100), since the validator waits for the
+	// node to sync and then watches it
 	Results map[string]string
 	// Block number the feeder gateway answers `get_block` with. The node's default
 	// latest block (100) when zero, which makes the node synced
@@ -100,7 +100,6 @@ func MockRPCServer(t *testing.T, mock MockRPC) *httptest.Server {
 	results := map[string]string{
 		"starknet_specVersion": `"v0.10.2"`,
 		"starknet_chainId":     `"0x534e5f5345504f4c4941"`, // SN_SEPOLIA
-		"starknet_syncing":     "false",
 		"starknet_blockHashAndNumber": fmt.Sprintf(
 			`{"block_hash": "0x1", "block_number": %d}`, mockLatestBlock,
 		),

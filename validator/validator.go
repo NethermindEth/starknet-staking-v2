@@ -34,8 +34,10 @@ var (
 
 type Validator struct {
 	provider *rpc.Provider
-	signer   signerP.Signer
-	logger   log.Logger
+	// Nil when the chain has no known feeder gateway
+	chainHead ChainHeadReader
+	signer    signerP.Signer
+	logger    log.Logger
 
 	rewardSigner signerP.RewardSigner
 
@@ -69,7 +71,8 @@ func newValidator(
 		return Validator{}, err
 	}
 
-	if err := waitForSyncedNode(ctx, provider, logger); err != nil {
+	chainHead, err := waitForSyncedNode(ctx, provider, logger)
+	if err != nil {
 		return Validator{}, err
 	}
 
@@ -147,6 +150,7 @@ func newValidator(
 
 	return Validator{
 		provider:     provider,
+		chainHead:    chainHead,
 		signer:       signer,
 		logger:       logger,
 		rewardSigner: rewardSigner,
@@ -154,14 +158,15 @@ func newValidator(
 	}, nil
 }
 
-// Waits for the node to be synced with the chain head reported by the sequencer. The
-// node is not waited for when the chain has no known feeder gateway
+// Waits for the node to be synced with the chain head reported by the sequencer, and
+// returns the reader of that chain head. The node is not waited for when the chain has
+// no known feeder gateway, in which case the reader is nil
 func waitForSyncedNode(
 	ctx context.Context, provider *rpc.Provider, logger log.Logger,
-) error {
+) (ChainHeadReader, error) {
 	chainID, err := provider.ChainID(ctx)
 	if err != nil {
-		return markIfTransient(fmt.Errorf("failed to fetch the chain id: %w", err))
+		return nil, markIfTransient(fmt.Errorf("failed to fetch the chain id: %w", err))
 	}
 
 	chainHead := NewChainHeadReader(chainID)
@@ -172,16 +177,16 @@ func waitForSyncedNode(
 			zap.String("chainID", chainID),
 		)
 
-		return nil
+		return nil, nil
 	}
 
 	// Logged before the check, which is silent while the feeder gateway does not answer
 	logger.Info("checking that the node is synced with the chain head")
 	if err := WaitUntilSynced(ctx, provider, chainHead, logger); err != nil {
-		return markIfTransient(fmt.Errorf("waiting for node to sync: %w", err))
+		return nil, markIfTransient(fmt.Errorf("waiting for node to sync: %w", err))
 	}
 
-	return nil
+	return chainHead, nil
 }
 
 func (v *Validator) ChainID(ctx context.Context) string {
@@ -221,7 +226,12 @@ func (v *Validator) Attest(
 	// Stopped before waiting for the goroutines, since it only ends with its context
 	monitorCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
-	wg.Go(func() { NewSyncMonitor(v.provider, v.logger, tracer).Run(monitorCtx) })
+	// Without a feeder gateway there is no chain head to compare the node with
+	if v.chainHead != nil {
+		wg.Go(func() {
+			NewSyncMonitor(v.provider, v.chainHead, v.logger, tracer).Run(monitorCtx)
+		})
+	}
 
 	return redactErrorURLs(RunBlockHeaderWatcher(
 		ctx, v.wsProvider, v.logger, v.signer, &dispatcher, maxRetries, wg, tracer,

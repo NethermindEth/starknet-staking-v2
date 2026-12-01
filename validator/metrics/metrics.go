@@ -70,7 +70,7 @@ func NewMetrics(serverAddress, chainID string, logger log.Logger) *Metrics {
 		nodeBlocksBehind: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "validator_attestation_node_blocks_behind",
-				Help: "How many blocks the node is behind the chain head it knows of, as reported by starknet_syncing (the feeder gateway head on Juno). 0 when the node is synced",
+				Help: "How many blocks the node is behind the chain head reported by the feeder gateway. 0 when the node is synced. Not updated on chains with no known feeder gateway",
 			},
 			[]string{networkLabel},
 		),
