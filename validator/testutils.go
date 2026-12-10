@@ -57,8 +57,7 @@ func LoadEnv(t *testing.T) (EnvVariable, error) {
 type MockRPC struct {
 	// Results by method name. `starknet_specVersion` and `starknet_chainId` (Sepolia)
 	// are answered by default, since creating an `rpc.Provider` requires them, and so
-	// is `starknet_blockHashAndNumber` (block 100), since the validator waits for the
-	// node to sync and then watches it
+	// is `starknet_blockHashAndNumber` (block 100), which the sync check requests
 	Results map[string]string
 	// Block number the feeder gateway answers `get_block` with. The node's default
 	// latest block (100) when zero, which makes the node synced
@@ -76,7 +75,7 @@ type MockRPC struct {
 
 const mockLatestBlock = 100
 
-// Points the validator at the server at rawURL as the feeder gateway, until the test
+// Points the sync check at the server at rawURL as the feeder gateway, until the test
 // ends. It is registered for Sepolia, the chain id `MockRPCServer` answers with, and
 // every other chain is removed so no test can reach a real feeder gateway
 func UseFeeder(t *testing.T, rawURL string) {
@@ -85,9 +84,15 @@ func UseFeeder(t *testing.T, rawURL string) {
 	feederURL, err := url.Parse(rawURL)
 	require.NoError(t, err)
 
-	feederURLs := FeederURLs
-	FeederURLs = map[string]*url.URL{"SN_SEPOLIA": feederURL}
-	t.Cleanup(func() { FeederURLs = feederURLs })
+	previous := feederURLs
+	feederURLs = map[string]*url.URL{"SN_SEPOLIA": feederURL}
+	t.Cleanup(func() { feederURLs = previous })
+}
+
+// Removes every feeder gateway, so the tests of a package can only reach the ones they
+// set with `UseFeeder`. Meant to be called from `TestMain`
+func NoFeeders() {
+	feederURLs = nil
 }
 
 // Starts a JSON-RPC server answering with the results configured in `mock`, closed on

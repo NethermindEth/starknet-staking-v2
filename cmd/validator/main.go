@@ -60,6 +60,7 @@ func NewCommand() cobra.Command {
 	var metricsF bool
 	var metricsHostF string
 	var metricsPortF string
+	var syncCheckF bool
 
 	var config configP.Config
 	var maxRetries types.Retries
@@ -95,6 +96,9 @@ func NewCommand() cobra.Command {
 		}
 		if cmd.Flags().Changed("max-tip") {
 			config.MaxTip = &maxTipF
+		}
+		if cmd.Flags().Changed("sync-check") {
+			config.SyncCheck = &syncCheckF
 		}
 		if err := checkThresholdFlags(cmd, &config); err != nil {
 			return err
@@ -283,6 +287,15 @@ func NewCommand() cobra.Command {
 		"Max tip, in FRI per L2 gas unit, to pay for the attestation transaction.\n"+
 			"The estimated tip is capped to this value. Set it to 0 to never pay a tip.\n"+
 			"Defaults to 'unlimited' if not specified (max uint64)",
+	)
+
+	cmd.Flags().BoolVar(
+		&syncCheckF,
+		"sync-check",
+		false,
+		"Wait at startup until the node is synced with the chain head, and warn when it\n"+
+			"falls behind while running. The chain head is read from the Starknet feeder\n"+
+			"gateway, which the validator must be able to reach. Only for Mainnet and Sepolia",
 	)
 
 	cmd.Flags().StringVar(&logLevelF, "log-level", log.INFO.String(), "Options: "+logLevels+".")

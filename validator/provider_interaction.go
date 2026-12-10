@@ -92,28 +92,44 @@ func NewProvider(
 
 const (
 	syncPollInterval = 10 * time.Second
-	syncLogEvery     = 6 // one progress log per minute
+	// While waiting, each log line is repeated at most this often
+	syncLogInterval = time.Minute
 )
 
 // Polls the node until its latest block is close to the chain head reported by the
-// sequencer. When the chain head cannot be read, the node is not waited for
+// sequencer. It keeps polling while the chain head cannot be read, since without it
+// there is no way to tell whether the node is synced
 func WaitUntilSynced(
 	ctx context.Context, provider rpc.RPCProvider, chainHead ChainHeadReader, logger log.Logger,
 ) error {
+	// Time waited since each line was last logged. They start at the interval, so the
+	// first one of each is logged at once
+	sinceBehindLog, sinceNoHeadLog := syncLogInterval, syncLogInterval
 	for polls := 0; ; polls++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
+		start := Now()
 		nodeBlock, headBlock, err := readSyncProgress(ctx, provider, chainHead)
-		if errors.Is(err, ErrChainHead) && ctx.Err() == nil {
-			logger.Warn(
-				"cannot read the chain head. "+
-					"Starting without checking that the node is synced",
-				zap.Error(err),
-			)
+		// The requests are counted as well, since they take long when the feeder gateway
+		// times out
+		pollTime := Now().Sub(start) + syncPollInterval
 
-			return nil
+		if errors.Is(err, ErrChainHead) && ctx.Err() == nil {
+			if sinceNoHeadLog >= syncLogInterval {
+				logger.Warn(
+					"cannot read the chain head, which the sync check (--sync-check) needs. "+
+						"Waiting for the feeder gateway to answer before starting",
+					zap.Error(err),
+				)
+				sinceNoHeadLog = 0
+			}
+			sinceNoHeadLog += pollTime
+			sinceBehindLog += pollTime
+			Sleep(syncPollInterval)
+
+			continue
 		}
 		if err != nil {
 			return err
@@ -136,14 +152,17 @@ func WaitUntilSynced(
 			return nil
 		}
 
-		if polls%syncLogEvery == 0 {
+		if sinceBehindLog >= syncLogInterval {
 			logger.Info(
 				"node is not synced. Waiting for it to sync before starting",
 				zap.Uint64("currentBlock", nodeBlock),
 				zap.Uint64("highestBlock", headBlock),
 				zap.Uint64("blocksBehind", behind),
 			)
+			sinceBehindLog = 0
 		}
+		sinceBehindLog += pollTime
+		sinceNoHeadLog += pollTime
 
 		Sleep(syncPollInterval)
 	}

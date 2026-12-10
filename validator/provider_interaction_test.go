@@ -3,6 +3,7 @@ package validator_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,7 +442,6 @@ func TestNewStartupLogs(t *testing.T) {
 		},
 		OnWSUpgrade: nil,
 	})
-	validator.UseFeeder(t, server.URL)
 
 	testCases := []struct {
 		name         string
@@ -499,6 +500,8 @@ type fakeChainHead struct {
 	blocks   []uint64
 	err      error
 	requests int
+	// Called on every request, when set
+	onRequest func()
 }
 
 func (f *fakeChainHead) BlockHeader(
@@ -508,6 +511,9 @@ func (f *fakeChainHead) BlockHeader(
 		return starknet.BlockHeader{}, fmt.Errorf("unexpected block id %q", blockID)
 	}
 	f.requests++
+	if f.onRequest != nil {
+		f.onRequest()
+	}
 	if f.err != nil {
 		return starknet.BlockHeader{}, f.err
 	}
@@ -526,8 +532,29 @@ func TestWaitUntilSynced(t *testing.T) {
 	const (
 		notSyncedLine = "node is not synced. Waiting for it to sync before starting"
 		syncedLine    = "node is synced\n"
-		pollInterval  = 10 * time.Second
+		noHeadLine    = "cannot read the chain head, which the sync check (--sync-check) needs. " +
+			"Waiting for the feeder gateway to answer before starting"
+		pollInterval = 10 * time.Second
 	)
+
+	// Makes the chain head requests fail until `failedPolls` polls have slept. Returns
+	// how many times the wait slept
+	failChainHead := func(t *testing.T, chainHead *fakeChainHead, failedPolls int) func() int {
+		t.Helper()
+
+		chainHead.err = errors.New("503 Service Unavailable")
+		sleeps := 0
+		sleep := validator.Sleep
+		validator.Sleep = func(time.Duration) {
+			sleeps++
+			if sleeps == failedPolls {
+				chainHead.err = nil
+			}
+		}
+		t.Cleanup(func() { validator.Sleep = sleep })
+
+		return func() int { return sleeps }
+	}
 
 	newLogger := func(t *testing.T) (log.Logger, *bytes.Buffer) {
 		t.Helper()
@@ -664,40 +691,139 @@ func TestWaitUntilSynced(t *testing.T) {
 		require.Zero(t, chainHead.requests)
 	})
 
-	t.Run("Chain head request fails", func(t *testing.T) {
+	t.Run("Chain head request fails, then answers", func(t *testing.T) {
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(100), nil)
-		chainHead := &fakeChainHead{err: errors.New("503 Service Unavailable")}
-		sleeps := recordSleeps(t)
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil).Times(2)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		sleeps := failChainHead(t, chainHead, 1)
 		logger, buf := newLogger(t)
 
 		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
 
 		require.NoError(t, err)
-		require.Empty(t, sleeps())
-		require.Contains(t, buf.String(), "WARN")
+		require.Equal(t, 1, sleeps())
+		logs := buf.String()
+		require.Contains(t, logs, "WARN")
 		require.Contains(
-			t, buf.String(), "cannot read the chain head. "+
-				"Starting without checking that the node is synced\t"+
-				`{"error": "feeder gateway request failed: 503 Service Unavailable"}`,
+			t, logs,
+			noHeadLine+"\t"+`{"error": "feeder gateway request failed: 503 Service Unavailable"}`,
 		)
-		require.NotContains(t, buf.String(), syncedLine)
+		require.NotContains(t, logs, notSyncedLine)
+		require.Greater(t, strings.Index(logs, syncedLine), strings.Index(logs, noHeadLine))
+	})
+
+	t.Run("Chain head request fails for a while", func(t *testing.T) {
+		const failedPolls = 8
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).
+			Return(nodeBlock(350), nil).Times(failedPolls + 1)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		sleeps := failChainHead(t, chainHead, failedPolls)
+		logger, buf := newLogger(t)
+
+		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
+
+		require.NoError(t, err)
+		require.Equal(t, failedPolls, sleeps())
+		// Logged on the first poll and on the 7th
+		require.Equal(t, 2, strings.Count(buf.String(), noHeadLine))
+		require.Equal(t, 1, strings.Count(buf.String(), syncedLine))
+	})
+
+	t.Run("Chain head request times out for a while", func(t *testing.T) {
+		const (
+			failedPolls = 8
+			// 3 tries of 5s each, with waits of 0.5s and 1s in between
+			requestTime = 16500 * time.Millisecond
+		)
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).
+			Return(nodeBlock(350), nil).Times(failedPolls + 1)
+		clock := time.Unix(0, 0)
+		now := validator.Now
+		validator.Now = func() time.Time { return clock }
+		t.Cleanup(func() { validator.Now = now })
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		chainHead.onRequest = func() {
+			if chainHead.err != nil {
+				clock = clock.Add(requestTime)
+			}
+		}
+		sleeps := failChainHead(t, chainHead, failedPolls)
+		logger, buf := newLogger(t)
+
+		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
+
+		require.NoError(t, err)
+		require.Equal(t, failedPolls, sleeps())
+		// A poll takes 26.5s, so it is logged on the 1st poll, the 4th and the 7th
+		require.Equal(t, 3, strings.Count(buf.String(), noHeadLine))
 	})
 
 	t.Run("Chain head request fails while the node is behind", func(t *testing.T) {
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(100), nil).Times(2)
+		gomock.InOrder(
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).
+				Return(nodeBlock(100), nil).Times(3),
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil),
+		)
 		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		// The chain head is read on the 1st poll, fails on the 2nd and is read again from
+		// the 3rd on
+		sleeps := 0
 		sleep := validator.Sleep
-		validator.Sleep = func(time.Duration) { chainHead.err = errors.New("timed out") }
+		validator.Sleep = func(time.Duration) {
+			sleeps++
+			chainHead.err = nil
+			if sleeps == 1 {
+				chainHead.err = errors.New("timed out")
+			}
+		}
+		t.Cleanup(func() { validator.Sleep = sleep })
+		logger, buf := newLogger(t)
+
+		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
+
+		// The node being behind does not let it start, whatever the chain head requests do
+		require.NoError(t, err)
+		require.Equal(t, 3, sleeps)
+		logs := buf.String()
+		// Logged less than a minute before, so not again once the chain head is back
+		require.Equal(t, 1, strings.Count(logs, notSyncedLine))
+		require.Equal(t, 1, strings.Count(logs, noHeadLine))
+		require.Less(t, strings.Index(logs, notSyncedLine), strings.Index(logs, noHeadLine))
+		require.Greater(t, strings.Index(logs, syncedLine), strings.Index(logs, noHeadLine))
+	})
+
+	t.Run("Chain head request fails every other poll", func(t *testing.T) {
+		const polls = 8
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		gomock.InOrder(
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).
+				Return(nodeBlock(100), nil).Times(polls),
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil),
+		)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		sleeps := 0
+		sleep := validator.Sleep
+		validator.Sleep = func(time.Duration) {
+			sleeps++
+			chainHead.err = nil
+			if sleeps%2 == 1 {
+				chainHead.err = errors.New("timed out")
+			}
+		}
 		t.Cleanup(func() { validator.Sleep = sleep })
 		logger, buf := newLogger(t)
 
 		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
 
 		require.NoError(t, err)
-		require.Contains(t, buf.String(), notSyncedLine)
-		require.Contains(t, buf.String(), "Starting without checking that the node is synced")
+		require.Equal(t, polls, sleeps)
+		// Each line once a minute, not once per change: the node being behind on the 1st
+		// poll and the 7th, the chain head on the 2nd and the 8th
+		require.Equal(t, 2, strings.Count(buf.String(), notSyncedLine))
+		require.Equal(t, 2, strings.Count(buf.String(), noHeadLine))
 	})
 
 	t.Run("Context cancelled while waiting", func(t *testing.T) {
@@ -732,6 +858,85 @@ func TestWaitUntilSynced(t *testing.T) {
 
 		require.ErrorIs(t, err, context.Canceled)
 		require.Empty(t, buf.String())
+	})
+}
+
+func TestNewSyncCheck(t *testing.T) {
+	newConfig := func(serverURL string, syncCheck *bool) config.Config {
+		return config.Config{
+			Provider:  config.Provider{HTTP: serverURL, WS: "ws://localhost:1"},
+			Signer:    config.Signer{OperationalAddress: "0x456", PrivKey: "0x123"},
+			SyncCheck: syncCheck,
+		}
+	}
+	newLogger := func(t *testing.T) (log.Logger, *bytes.Buffer) {
+		t.Helper()
+
+		var buf bytes.Buffer
+		logger, err := log.NewZapLogger(
+			log.NewLevel(log.INFO), log.WithWriter(&buf), log.WithColour(false),
+		)
+		require.NoError(t, err)
+
+		return logger, &buf
+	}
+
+	for name, syncCheck := range map[string]*bool{"Not set": nil, "Disabled": new(false)} {
+		t.Run(name+" starts without checking the node", func(t *testing.T) {
+			var syncRequests atomic.Int64
+			server := validator.MockRPCServer(t, validator.MockRPC{
+				OnRequest: func(method string, _ []json.RawMessage) {
+					if method == "starknet_blockHashAndNumber" {
+						syncRequests.Add(1)
+					}
+				},
+			})
+			feeder := httptest.NewServer(http.HandlerFunc(
+				func(http.ResponseWriter, *http.Request) { syncRequests.Add(1) },
+			))
+			t.Cleanup(feeder.Close)
+			validator.UseFeeder(t, feeder.URL)
+			conf := newConfig(server.URL, syncCheck)
+			logger, buf := newLogger(t)
+
+			_, err := validator.New(t.Context(), &conf, new(config.StarknetConfig), logger)
+
+			require.NoError(t, err)
+			require.Zero(t, syncRequests.Load())
+			require.NotContains(t, buf.String(), "synced")
+		})
+	}
+
+	t.Run("Enabled checks the node against the feeder gateway", func(t *testing.T) {
+		server := validator.MockRPCServer(t, validator.MockRPC{})
+		validator.UseFeeder(t, server.URL)
+		conf := newConfig(server.URL, new(true))
+		logger, buf := newLogger(t)
+
+		_, err := validator.New(t.Context(), &conf, new(config.StarknetConfig), logger)
+
+		require.NoError(t, err)
+		require.Contains(
+			t, buf.String(), "checking that the node is synced with the chain head\t"+
+				`{"feederGateway": "`+server.URL+`"}`,
+		)
+	})
+
+	t.Run("Enabled on a chain with no known feeder gateway fails", func(t *testing.T) {
+		server := validator.MockRPCServer(t, validator.MockRPC{
+			Results: map[string]string{"starknet_chainId": `"0x534e5f435553544f4d"`}, // SN_CUSTOM
+		})
+		conf := newConfig(server.URL, new(true))
+
+		_, err := validator.New(
+			t.Context(), &conf, new(config.StarknetConfig), log.NewNopZapLogger(),
+		)
+
+		require.EqualError(
+			t, err, `the sync check is not available for chain id "SN_CUSTOM" (the feeder `+
+				"gateway is known only for SN_MAIN and SN_SEPOLIA): disable --sync-check",
+		)
+		require.NotErrorIs(t, err, validator.ErrTransient)
 	})
 }
 

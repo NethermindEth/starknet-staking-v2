@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,14 +33,22 @@ const (
 	startupRetryLog      = "cannot start validator. Retrying in 3s"
 	syncPollDelay        = 10 * time.Second
 	// What a `nodeFault` gets as the method of a feeder gateway request
-	feederRequest = "feeder get_block"
+	feederRequest   = "feeder get_block"
+	syncCheckFlag   = "--sync-check"
+	syncCheckEnvVar = "VALIDATOR_SYNC_CHECK"
+	// Logged when the sync check starts
+	syncCheckingLog = "checking that the node is synced with the chain head"
 )
 
 var startupRetries atomic.Int64
 
 func TestMain(m *testing.M) {
-	// No test may reach a real feeder gateway. Tests set a local one with `UseFeeder`
-	validator.FeederURLs = nil
+	// No test may reach a real feeder gateway. Tests set a local one with `UseFeeder`,
+	// and the sync check is only enabled by the tests that say so
+	validator.NoFeeders()
+	if err := os.Unsetenv(syncCheckEnvVar); err != nil {
+		panic(err)
+	}
 	if os.Getenv(runMainEnvVar) != "" {
 		validator.Sleep = func(time.Duration) {}
 		command := main.NewCommand()
@@ -234,8 +243,12 @@ func TestStartupRetries(t *testing.T) {
 
 	t.Run("Provider failing temporarily", func(t *testing.T) {
 		testCases := []struct {
-			name  string
-			fault nodeFault
+			name      string
+			fault     nodeFault
+			extraArgs []string
+			// Error of the retries, and whether the sync check ran once they were over
+			retriedErr string
+			checked    bool
 		}{
 			{
 				name: "HTTP 503",
@@ -250,34 +263,75 @@ func TestStartupRetries(t *testing.T) {
 				),
 			},
 			{
-				name: "latest block request",
+				name: "chain id request of the sync check",
+				fault: failFirst(
+					2, "starknet_chainId", "", http.StatusBadGateway, "bad gateway",
+				),
+				extraArgs:  []string{syncCheckFlag},
+				retriedErr: "failed to fetch the chain id: ",
+				checked:    true,
+			},
+			{
+				name: "latest block request of the sync check",
 				fault: failFirst(
 					2, "starknet_blockHashAndNumber", "", http.StatusServiceUnavailable,
 					"unavailable",
 				),
+				extraArgs:  []string{syncCheckFlag},
+				retriedErr: "waiting for node to sync: ",
+				checked:    true,
 			},
 		}
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, httpURL, wsURL := newFaultyNode(t, supportedSpecVersion, tc.fault)
 
-				retries, logs, err := runValidator(t, ctx, validatorArgs(httpURL, wsURL, ""))
+				retries, logs, err := runValidator(
+					t, ctx, validatorArgs(httpURL, wsURL, "", tc.extraArgs...),
+				)
 
 				require.NoError(t, err)
 				require.Equal(t, 2, retries)
 				require.Equal(t, 2, strings.Count(logs, startupRetryLog))
+				require.Equal(
+					t, 2, strings.Count(logs, startupRetryLog+"\t"+`{"error": "`+tc.retriedErr),
+				)
+				require.Equal(t, tc.checked, strings.Contains(logs, syncCheckingLog))
 			})
 		}
 	})
 
-	t.Run("Waits for a node behind the chain head", func(t *testing.T) {
+	t.Run("Starts without the sync check by default", func(t *testing.T) {
+		var syncRequests atomic.Int64
+		ctx, httpURL, wsURL := newFaultyNode(
+			t, supportedSpecVersion, func(method, _ string) (int, string, bool) {
+				if method == feederRequest || method == "starknet_blockHashAndNumber" {
+					syncRequests.Add(1)
+				}
+
+				return 0, "", false
+			},
+		)
+
+		retries, logs, err := runValidator(t, ctx, validatorArgs(httpURL, wsURL, ""))
+
+		require.NoError(t, err)
+		require.Equal(t, 0, retries)
+		require.NotContains(t, logs, "synced")
+		require.Contains(t, logs, "using internal signer")
+		require.Zero(t, syncRequests.Load())
+	})
+
+	t.Run("Sync check waits for a node behind the chain head", func(t *testing.T) {
 		const behindBody = `{"jsonrpc": "2.0", "id": 1, "result": ` +
 			`{"block_hash": "0x2", "block_number": 10}}`
 		ctx, httpURL, wsURL := newFaultyNode(t, supportedSpecVersion, failFirst(
 			2, "starknet_blockHashAndNumber", "", http.StatusOK, behindBody,
 		))
 
-		retries, logs, err := runValidator(t, ctx, validatorArgs(httpURL, wsURL, ""))
+		retries, logs, err := runValidator(
+			t, ctx, validatorArgs(httpURL, wsURL, "", syncCheckFlag),
+		)
 
 		require.NoError(t, err)
 		require.Equal(t, 0, retries)
@@ -288,52 +342,99 @@ func TestStartupRetries(t *testing.T) {
 		require.Less(t, syncedAt, strings.Index(logs, "using internal signer"))
 	})
 
-	t.Run("Starts without the sync check when the feeder gateway fails", func(t *testing.T) {
+	t.Run("Sync check waits for a feeder gateway that fails", func(t *testing.T) {
+		// A chain head request is tried 3 times, so this fails the first one
 		ctx, httpURL, wsURL := newFaultyNode(t, supportedSpecVersion, failFirst(
-			math.MaxInt, feederRequest, "", http.StatusServiceUnavailable, "unavailable",
+			3, feederRequest, "", http.StatusServiceUnavailable, "unavailable",
 		))
 
-		retries, logs, err := runValidator(t, ctx, validatorArgs(httpURL, wsURL, ""))
+		retries, logs, err := runValidator(
+			t, ctx, validatorArgs(httpURL, wsURL, "", syncCheckFlag),
+		)
 
 		require.NoError(t, err)
 		require.Equal(t, 0, retries)
-		require.Contains(
-			t, logs, "cannot read the chain head. "+
-				"Starting without checking that the node is synced\t"+
-				`{"error": "feeder gateway request failed: 503 Service Unavailable"}`,
-		)
+		const noHeadLine = "cannot read the chain head, which the sync check (--sync-check) " +
+			"needs. Waiting for the feeder gateway to answer before starting\t" +
+			`{"error": "feeder gateway request failed: 503 Service Unavailable"}`
+		require.Equal(t, 1, strings.Count(logs, noHeadLine))
 		// Logged before the check, so a feeder gateway slow to fail is not a silent wait
-		checkingAt := strings.Index(logs, "checking that the node is synced with the chain head")
+		checkingAt := strings.Index(logs, syncCheckingLog)
 		require.GreaterOrEqual(t, checkingAt, 0)
-		require.Less(t, checkingAt, strings.Index(logs, "cannot read the chain head"))
-		require.NotContains(t, logs, "node is synced\n")
-		require.Contains(t, logs, "using internal signer")
+		require.Less(t, checkingAt, strings.Index(logs, noHeadLine))
+		syncedAt := strings.Index(logs, "node is synced\n")
+		require.Greater(t, syncedAt, strings.Index(logs, noHeadLine))
+		require.Less(t, syncedAt, strings.Index(logs, "using internal signer"))
 	})
 
-	t.Run("Starts without the sync check on a chain with no known feeder", func(t *testing.T) {
-		feederRequests := 0
+	t.Run("Sync check fails on a chain with no known feeder", func(t *testing.T) {
+		const customChainBody = `{"jsonrpc": "2.0", "id": 1, "result": "0x534e5f435553544f4d"}`
+		var feederRequests atomic.Int64
+		chainID := failFirst(math.MaxInt, "starknet_chainId", "", http.StatusOK, customChainBody)
 		ctx, httpURL, wsURL := newFaultyNode(
-			t, supportedSpecVersion, func(method, _ string) (int, string, bool) {
+			t, supportedSpecVersion, func(method, entryPoint string) (int, string, bool) {
 				if method == feederRequest {
-					feederRequests++
+					feederRequests.Add(1)
 				}
 
-				return 0, "", false
+				return chainID(method, entryPoint)
 			},
 		)
-		validator.FeederURLs = nil
 
-		retries, logs, err := runValidator(t, ctx, validatorArgs(httpURL, wsURL, ""))
-
-		require.NoError(t, err)
-		require.Equal(t, 0, retries)
-		require.Contains(
-			t, logs, "no feeder gateway known for this chain. "+
-				`Starting without checking that the node is synced	{"chainID": "SN_SEPOLIA"}`,
+		retries, logs, err := runValidator(
+			t, ctx, validatorArgs(httpURL, wsURL, "", syncCheckFlag),
 		)
-		require.NotContains(t, logs, "checking that the node is synced with the chain head")
-		require.Contains(t, logs, "using internal signer")
-		require.Zero(t, feederRequests)
+
+		require.ErrorContains(
+			t, err, `cannot start validator: the sync check is not available for chain id `+
+				`"SN_CUSTOM" (the feeder gateway is known only for SN_SEPOLIA): `+
+				"disable --sync-check",
+		)
+		require.Equal(t, 0, retries)
+		require.NotContains(t, logs, syncCheckingLog)
+		require.NotContains(t, logs, "using internal signer")
+		require.Zero(t, feederRequests.Load())
+	})
+
+	t.Run("Sync check set through the config sources", func(t *testing.T) {
+		const enabled = "true"
+		testCases := []struct {
+			name       string
+			flag       string
+			envVar     string
+			configFile string
+			checked    bool
+		}{
+			{name: "flag", flag: syncCheckFlag, checked: true},
+			{name: "env var", envVar: enabled, checked: true},
+			{name: "config file", configFile: `{"syncCheck": true}`, checked: true},
+			{name: "flag over env var", flag: "--sync-check=false", envVar: enabled},
+			{name: "env var over config file", envVar: "false", configFile: `{"syncCheck": true}`},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, httpURL, wsURL := newFaultyNode(t, supportedSpecVersion, noFault)
+				var extraArgs []string
+				if tc.flag != "" {
+					extraArgs = append(extraArgs, tc.flag)
+				}
+				// An empty env var is the same as an unset one
+				t.Setenv(syncCheckEnvVar, tc.envVar)
+				if tc.configFile != "" {
+					configPath := filepath.Join(t.TempDir(), "config.json")
+					require.NoError(t, os.WriteFile(configPath, []byte(tc.configFile), 0o600))
+					extraArgs = append(extraArgs, "--config", configPath)
+				}
+
+				_, logs, err := runValidator(
+					t, ctx, validatorArgs(httpURL, wsURL, "", extraArgs...),
+				)
+
+				require.NoError(t, err)
+				require.Equal(t, tc.checked, strings.Contains(logs, syncCheckingLog))
+				require.Contains(t, logs, "using internal signer")
+			})
+		}
 	})
 
 	t.Run("Reward startup calls failing temporarily", func(t *testing.T) {

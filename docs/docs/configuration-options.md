@@ -45,3 +45,9 @@ import ExpandableTable from "@site/src/components/ExpandableTable";
 :::warning Low max tip
 The tip affects how fast a transaction is included in a block. With no tip, or a max tip well below what other transactions are paying, an attestation may take longer to be included, especially when the network is busy. If it isn't included before the attestation window ends, the attestation is missed.
 :::
+
+7. **Sync Check**: `--sync-check` makes the validator check that the node is synced with the chain head. A node that is still syncing delivers old blocks in quick succession, which can make the validator send outdated attestations. Disabled by default. When enabled:
+   - At startup, the validator waits until the node is less than 10 blocks behind the chain head, logging the progress once a minute. It also waits while the chain head cannot be read. This wait lasts for as long as it takes: `--max-retries` does not limit it, and only the requests to the node that fail during the wait count as retries.
+   - While running, it compares the node with the chain head every minute. It logs a warning when the node is 10 or more blocks behind, and reports the distance in the `validator_attestation_node_blocks_behind` [metric](./metrics). The validator keeps attesting in either case.
+
+   The chain head is read from the Starknet feeder gateway (`feeder.alpha-mainnet.starknet.io` on Mainnet, `feeder.alpha-sepolia.starknet.io` on Sepolia), so the machine running the validator must be able to reach it over HTTPS. On any other network the feeder gateway is not known and the validator does not start with this option enabled.

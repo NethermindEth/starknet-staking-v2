@@ -330,6 +330,9 @@ type Config struct {
 	// pointer so that an explicit 0 (never pay a tip) can be told apart from a value not
 	// set, and isn't overridden by a lower priority config source
 	MaxTip *uint64 `json:"maxTip"`
+	// Whether to wait for the node to be synced before starting, and to watch it
+	// while running
+	SyncCheck *bool `json:"syncCheck"`
 }
 
 // The max retries can be written either as a string or as a number
@@ -420,6 +423,18 @@ func FromEnv() (Config, error) {
 		maxTip = &parsed
 	}
 
+	var syncCheck *bool
+	if value := os.Getenv("VALIDATOR_SYNC_CHECK"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return Config{}, fmt.Errorf(
+				"invalid VALIDATOR_SYNC_CHECK env var, not a valid boolean: %w",
+				err,
+			)
+		}
+		syncCheck = &parsed
+	}
+
 	return Config{
 		Provider:         ProviderFromEnv(),
 		Signer:           SignerFromEnv(),
@@ -430,6 +445,7 @@ func FromEnv() (Config, error) {
 		BalanceThreshold: balanceThreshold,
 		LogLevel:         logLevel,
 		MaxTip:           maxTip,
+		SyncCheck:        syncCheck,
 	}, nil
 }
 
@@ -476,6 +492,9 @@ func (c *Config) Fill(other *Config) {
 	if c.MaxTip == nil {
 		c.MaxTip = other.MaxTip
 	}
+	if c.SyncCheck == nil {
+		c.SyncCheck = other.SyncCheck
+	}
 }
 
 // Sets default values for the fields not provided by any config source
@@ -490,6 +509,11 @@ func (c *Config) MaxTipOrDefault() uint64 {
 	}
 
 	return *c.MaxTip
+}
+
+// Returns whether the sync check is enabled, which it is not unless set
+func (c *Config) SyncCheckEnabled() bool {
+	return c.SyncCheck != nil && *c.SyncCheck
 }
 
 // Verifies its data is appropiatly set

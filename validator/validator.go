@@ -3,7 +3,10 @@ package validator
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NethermindEth/juno/utils/log"
@@ -34,7 +37,7 @@ var (
 
 type Validator struct {
 	provider *rpc.Provider
-	// Nil when the chain has no known feeder gateway
+	// Nil when the sync check is disabled
 	chainHead ChainHeadReader
 	signer    signerP.Signer
 	logger    log.Logger
@@ -71,9 +74,12 @@ func newValidator(
 		return Validator{}, err
 	}
 
-	chainHead, err := waitForSyncedNode(ctx, provider, logger)
-	if err != nil {
-		return Validator{}, err
+	var chainHead ChainHeadReader
+	if conf.SyncCheckEnabled() {
+		chainHead, err = waitForSyncedNode(ctx, provider, logger)
+		if err != nil {
+			return Validator{}, err
+		}
 	}
 
 	var signer signerP.Signer
@@ -159,8 +165,8 @@ func newValidator(
 }
 
 // Waits for the node to be synced with the chain head reported by the sequencer, and
-// returns the reader of that chain head. The node is not waited for when the chain has
-// no known feeder gateway, in which case the reader is nil
+// returns the reader of that chain head. It fails on a chain with no known feeder
+// gateway, where the chain head cannot be read
 func waitForSyncedNode(
 	ctx context.Context, provider *rpc.Provider, logger log.Logger,
 ) (ChainHeadReader, error) {
@@ -171,17 +177,18 @@ func waitForSyncedNode(
 
 	chainHead := NewChainHeadReader(chainID)
 	if chainHead == nil {
-		logger.Warn(
-			"no feeder gateway known for this chain. "+
-				"Starting without checking that the node is synced",
-			zap.String("chainID", chainID),
+		return nil, fmt.Errorf(
+			"the sync check is not available for chain id %q (the feeder gateway is known "+
+				"only for %s): disable --sync-check",
+			chainID,
+			strings.Join(slices.Sorted(maps.Keys(feederURLs)), " and "),
 		)
-
-		return nil, nil
 	}
 
-	// Logged before the check, which is silent while the feeder gateway does not answer
-	logger.Info("checking that the node is synced with the chain head")
+	logger.Info(
+		"checking that the node is synced with the chain head",
+		zap.Stringer("feederGateway", feederURLs[chainID]),
+	)
 	if err := WaitUntilSynced(ctx, provider, chainHead, logger); err != nil {
 		return nil, markIfTransient(fmt.Errorf("waiting for node to sync: %w", err))
 	}
@@ -226,7 +233,7 @@ func (v *Validator) Attest(
 	// Stopped before waiting for the goroutines, since it only ends with its context
 	monitorCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
-	// Without a feeder gateway there is no chain head to compare the node with
+	// Only with the sync check enabled
 	if v.chainHead != nil {
 		wg.Go(func() {
 			NewSyncMonitor(v.provider, v.chainHead, v.logger, tracer).Run(monitorCtx)

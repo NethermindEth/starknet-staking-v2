@@ -22,6 +22,9 @@ import (
 // Created a function variable for mocking purposes in tests
 var Sleep = time.Sleep
 
+// A variable so tests can control the time that requests take
+var Now = time.Now
+
 var ErrTxnHashNotFound = rpc.ErrHashNotFound
 
 type AttestStatus uint8

@@ -22,7 +22,7 @@ const (
 )
 
 // Feeder gateway URL by chain id. A variable so tests can use a local server
-var FeederURLs = map[string]*url.URL{
+var feederURLs = map[string]*url.URL{
 	networks.Mainnet.L2ChainID: networks.Mainnet.FeederURL,
 	networks.Sepolia.L2ChainID: networks.Sepolia.FeederURL,
 }
@@ -35,7 +35,7 @@ type ChainHeadReader interface {
 // Returns a reader of the chain head of the given chain, or nil when the chain has no
 // known feeder gateway
 func NewChainHeadReader(chainID string) ChainHeadReader {
-	feederURL, ok := FeederURLs[chainID]
+	feederURL, ok := feederURLs[chainID]
 	if !ok {
 		return nil
 	}

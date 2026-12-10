@@ -258,7 +258,7 @@ func TestAttestSyncMonitor(t *testing.T) {
 	// retries left. `sleep` runs between the dials. Returns how many times the latest
 	// block of the node was requested
 	runAttest := func(
-		t *testing.T, knownFeeder bool, tracer metrics.Tracer, sleep func(time.Duration),
+		t *testing.T, syncCheck bool, tracer metrics.Tracer, sleep func(time.Duration),
 	) int64 {
 		t.Helper()
 
@@ -281,14 +281,12 @@ func TestAttestSyncMonitor(t *testing.T) {
 			},
 		})
 		validator.UseFeeder(t, server.URL)
-		if !knownFeeder {
-			validator.FeederURLs = nil
-		}
 		conf := config.Config{
 			Provider: config.Provider{
 				HTTP: server.URL, WS: "ws" + strings.TrimPrefix(server.URL, "http"),
 			},
-			Signer: config.Signer{OperationalAddress: "0x456", PrivKey: "0x123"},
+			Signer:    config.Signer{OperationalAddress: "0x456", PrivKey: "0x123"},
+			SyncCheck: &syncCheck,
 		}
 		v, err := validator.New(
 			t.Context(), &conf, new(config.StarknetConfig), log.NewNopZapLogger(),
@@ -304,7 +302,7 @@ func TestAttestSyncMonitor(t *testing.T) {
 		return latestBlockRequests.Load()
 	}
 
-	t.Run("Watches the node on a chain with a known feeder gateway", func(t *testing.T) {
+	t.Run("Watches the node with the sync check enabled", func(t *testing.T) {
 		tracer := &signallingTracer{checked: make(chan struct{})}
 		// Holds the WS dial retries until the monitor has checked the node
 		waitForCheck := func(time.Duration) { <-tracer.checked }
@@ -316,7 +314,7 @@ func TestAttestSyncMonitor(t *testing.T) {
 		require.Equal(t, int64(2), latestBlockRequests)
 	})
 
-	t.Run("Does not watch the node on a chain with no known feeder gateway", func(t *testing.T) {
+	t.Run("Does not watch the node with the sync check disabled", func(t *testing.T) {
 		tracer := new(blocksBehindTracer)
 		// Long enough for a monitor to check the node, if there was one
 		shortSleep := func(time.Duration) { time.Sleep(20 * time.Millisecond) }

@@ -5,7 +5,7 @@ Validator software written in Go for Starknet staking v2 as specified in [SNIP 2
 
 ## Requirements
 
-- A connection to a [Starknet node or RPC endpoint](https://www.starknet.io/fullnodes-rpc-services/) that serves RPC v0.10 (the `/rpc/v0_10` path on Juno and Pathfinder). For reliability reasons we recommend stakers to host their own nodes. See [Juno](https://github.com/NethermindEth/juno) and [Pathfinder](https://github.com/software-mansion/pathfinder). At startup, the validator waits until the node reports it is synced.
+- A connection to a [Starknet node or RPC endpoint](https://www.starknet.io/fullnodes-rpc-services/) that serves RPC v0.10 (the `/rpc/v0_10` path on Juno and Pathfinder). For reliability reasons we recommend stakers to host their own nodes. See [Juno](https://github.com/NethermindEth/juno) and [Pathfinder](https://github.com/software-mansion/pathfinder).
 - An account with enough funds to pay for the attestation transactions.
 
 ## Installation
@@ -121,6 +121,8 @@ In addition to the configuration described above, the tool allows for other non-
 4. `--log-level` set's the tool logging level. Defaults to `info`.
 
 5. `--max-tip` caps the tip of the attestation transactions, in FRI per L2 gas unit. When the estimated tip is above it, the max tip is used instead and a warning is logged. Set it to 0 to never pay a tip. Defaults to unlimited.
+
+6. `--sync-check` makes the validator wait at startup until the node is synced with the chain head, and warn when the node falls behind while running. The chain head is read from the Starknet feeder gateway, so the validator must be able to reach it, and it only works on Mainnet and Sepolia. Disabled by default.
 
 ## Other features
 
