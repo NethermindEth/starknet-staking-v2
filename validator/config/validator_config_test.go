@@ -73,7 +73,8 @@ func TestConfigFromFile(t *testing.T) {
             "maxRetries": "10",
             "balanceThreshold": 0,
             "logLevel": "debug",
-            "maxTip": 5000
+            "maxTip": 5000,
+            "syncCheck": true
         }`)
 		config, err := FromData(data)
 		require.NoError(t, err)
@@ -104,6 +105,7 @@ func TestConfigFromFile(t *testing.T) {
 			BalanceThreshold: new(0.0),
 			LogLevel:         new("debug"),
 			MaxTip:           new(uint64(5000)),
+			SyncCheck:        new(true),
 		}
 		require.Equal(t, expectedConfig, config)
 	})
@@ -259,6 +261,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("VALIDATOR_BALANCE_THRESHOLD", "0")
 	t.Setenv("VALIDATOR_LOG_LEVEL", "debug")
 	t.Setenv("VALIDATOR_MAX_TIP", "5000")
+	t.Setenv("VALIDATOR_SYNC_CHECK", "true")
 
 	config, err := FromEnv()
 	require.NoError(t, err)
@@ -272,6 +275,7 @@ func TestConfigFromEnv(t *testing.T) {
 		BalanceThreshold: new(0.0),
 		LogLevel:         new("debug"),
 		MaxTip:           new(uint64(5000)),
+		SyncCheck:        new(true),
 	}
 	require.Equal(t, expectedConfig, config)
 }
@@ -280,7 +284,7 @@ func TestConfigFromEnvUnset(t *testing.T) {
 	for _, envVar := range []string{
 		"VALIDATOR_METRICS_ENABLED", "VALIDATOR_METRICS_HOST", "VALIDATOR_METRICS_PORT",
 		"VALIDATOR_MAX_RETRIES", "VALIDATOR_BALANCE_THRESHOLD", "VALIDATOR_LOG_LEVEL",
-		"VALIDATOR_MAX_TIP",
+		"VALIDATOR_MAX_TIP", "VALIDATOR_SYNC_CHECK",
 	} {
 		// An empty env var is the same as an unset one
 		t.Setenv(envVar, "")
@@ -293,6 +297,7 @@ func TestConfigFromEnvUnset(t *testing.T) {
 	require.Nil(t, config.BalanceThreshold)
 	require.Nil(t, config.LogLevel)
 	require.Nil(t, config.MaxTip)
+	require.Nil(t, config.SyncCheck)
 }
 
 func TestConfigFromEnvInvalidValues(t *testing.T) {
@@ -302,6 +307,7 @@ func TestConfigFromEnvInvalidValues(t *testing.T) {
 	}{
 		{envVar: "VALIDATOR_METRICS_ENABLED", value: "maybe"},
 		{envVar: "VALIDATOR_BALANCE_THRESHOLD", value: "plenty"},
+		{envVar: "VALIDATOR_SYNC_CHECK", value: "maybe"},
 	}
 
 	for _, tc := range testCases {
@@ -692,6 +698,7 @@ func TestConfigFillKeepsExplicitZeroValues(t *testing.T) {
 	high := Config{
 		Metrics:          Metrics{Enabled: new(false), Host: new("")},
 		BalanceThreshold: new(0.0),
+		SyncCheck:        new(false),
 	}
 	low := Config{
 		Contracts: Contracts{Attest: "0xa77", Staking: "0x57a"},
@@ -703,6 +710,7 @@ func TestConfigFillKeepsExplicitZeroValues(t *testing.T) {
 		MaxRetries:       new("10"),
 		BalanceThreshold: new(50.0),
 		LogLevel:         new("debug"),
+		SyncCheck:        new(true),
 	}
 
 	high.Fill(&low)
@@ -717,8 +725,29 @@ func TestConfigFillKeepsExplicitZeroValues(t *testing.T) {
 		MaxRetries:       new("10"),
 		BalanceThreshold: new(0.0),
 		LogLevel:         new("debug"),
+		SyncCheck:        new(false),
 	}
 	assert.Equal(t, expected, high)
+}
+
+func TestConfigSyncCheckEnabled(t *testing.T) {
+	testCases := []struct {
+		name      string
+		syncCheck *bool
+		expected  bool
+	}{
+		{name: "Not set is disabled", syncCheck: nil, expected: false},
+		{name: "Explicit false is disabled", syncCheck: new(false), expected: false},
+		{name: "Explicit true is enabled", syncCheck: new(true), expected: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := Config{SyncCheck: tc.syncCheck}
+
+			require.Equal(t, tc.expected, config.SyncCheckEnabled())
+		})
+	}
 }
 
 func TestConfigCheckSources(t *testing.T) {

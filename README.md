@@ -122,6 +122,8 @@ In addition to the configuration described above, the tool allows for other non-
 
 5. `--max-tip` caps the tip of the attestation transactions, in FRI per L2 gas unit. When the estimated tip is above it, the max tip is used instead and a warning is logged. Set it to 0 to never pay a tip. Defaults to unlimited.
 
+6. `--sync-check` makes the validator wait at startup until the node is synced with the chain head, and warn when the node falls behind while running. The chain head is read from the Starknet feeder gateway, so the validator must be able to reach it, and it only works on Mainnet and Sepolia. Disabled by default.
+
 ## Other features
 
 We offer advance features such as **[external signing](https://nethermindeth.github.io/starknet-staking-v2/external-signer)**, **[monitoring via prometheus](https://nethermindeth.github.io/starknet-staking-v2/metrics)** and **[automatic reward claiming](https://nethermindeth.github.io/starknet-staking-v2/auto-claim)**. 

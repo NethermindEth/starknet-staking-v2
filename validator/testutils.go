@@ -7,8 +7,10 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/NethermindEth/juno/core/felt"
 	"github.com/NethermindEth/starknet-staking-v2/validator/config"
@@ -55,7 +57,8 @@ func LoadEnv(t *testing.T) (EnvVariable, error) {
 // raw JSON value.
 type MockRPC struct {
 	// Results by method name. `starknet_specVersion` and `starknet_chainId` (Sepolia)
-	// are answered by default, since creating an `rpc.Provider` requires them
+	// are answered by default, since creating an `rpc.Provider` requires them, and so
+	// is `starknet_blockHashAndNumber` (block 100), which the sync check requests
 	Results map[string]string
 	// `starknet_call` results by entry point selector name
 	CallResults map[string]string
@@ -66,15 +69,51 @@ type MockRPC struct {
 	OnRequest   func(method string, params []json.RawMessage)
 }
 
+const mockLatestBlock = 100
+
+// Points the sync check at the server at rawURL as the feeder gateway, until the test
+// ends. It is registered for Sepolia, the chain id `MockRPCServer` answers with, and
+// every other chain is removed so no test can reach a real feeder gateway
+func UseFeeder(t *testing.T, rawURL string) {
+	t.Helper()
+
+	feederURL, err := url.Parse(rawURL)
+	require.NoError(t, err)
+
+	previous := feederURLs
+	feederURLs = map[string]*url.URL{"SN_SEPOLIA": feederURL}
+	t.Cleanup(func() { feederURLs = previous })
+}
+
+// Removes every feeder gateway, so the tests of a package can only reach the ones they
+// set with `UseFeeder`. Meant to be called from `TestMain`
+func NoFeeders() {
+	feederURLs = nil
+}
+
+// Makes the sync check wait for an answer of the node for `timeout`, until the test ends
+func UseSyncNodeTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
+
+	previous := syncNodeTimeout
+	syncNodeTimeout = timeout
+	t.Cleanup(func() { syncNodeTimeout = previous })
+}
+
 // Starts a JSON-RPC server answering with the results configured in `mock`, closed on
-// test cleanup. Any other request gets a JSON-RPC error instead of failing the test,
-// since requests from background goroutines can arrive after it ends.
+// test cleanup. It answers as a feeder gateway as well, with the node's default latest
+// block as the chain head, which makes the node synced. Any other request gets a
+// JSON-RPC error instead of failing the test, since requests from background goroutines
+// can arrive after it ends.
 func MockRPCServer(t *testing.T, mock MockRPC) *httptest.Server {
 	t.Helper()
 
 	results := map[string]string{
 		"starknet_specVersion": `"v0.10.2"`,
 		"starknet_chainId":     `"0x534e5f5345504f4c4941"`, // SN_SEPOLIA
+		"starknet_blockHashAndNumber": fmt.Sprintf(
+			`{"block_hash": "0x1", "block_number": %d}`, mockLatestBlock,
+		),
 	}
 	maps.Copy(results, mock.Results)
 
@@ -93,6 +132,12 @@ func MockRPCServer(t *testing.T, mock MockRPC) *httptest.Server {
 				mock.OnWSUpgrade()
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+		// The feeder gateway is the only one queried with GET requests
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprintf(w, `{"block_hash": "0x1", "block_number": %d}`, mockLatestBlock)
 
 			return
 		}

@@ -90,6 +90,93 @@ func NewProvider(
 	return provider, nil
 }
 
+const (
+	syncPollInterval = 10 * time.Second
+	// While waiting, each log line is repeated at most this often
+	syncLogInterval = time.Minute
+)
+
+// Polls the node until its latest block is close to the chain head reported by the
+// sequencer. It keeps polling while the chain head cannot be read, since without it
+// there is no way to tell whether the node is synced
+func WaitUntilSynced(
+	ctx context.Context, provider rpc.RPCProvider, chainHead ChainHeadReader, logger log.Logger,
+) error {
+	// Time waited since each line was last logged. They start at the interval, so the
+	// first one of each is logged at once
+	sinceBehindLog, sinceNoHeadLog := syncLogInterval, syncLogInterval
+	for polls := 0; ; polls++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		start := Now()
+		nodeBlock, headBlock, err := readSyncProgress(ctx, provider, chainHead)
+		// The requests are counted as well, since they take long when the feeder gateway
+		// times out
+		pollTime := Now().Sub(start) + syncPollInterval
+
+		if errors.Is(err, ErrChainHead) && ctx.Err() == nil {
+			if sinceNoHeadLog >= syncLogInterval {
+				logger.Warn(
+					"cannot read the chain head, which the sync check (--sync-check) needs. "+
+						"Waiting for the feeder gateway to answer before starting",
+					zap.Error(err),
+				)
+				sinceNoHeadLog = 0
+			}
+			sinceNoHeadLog += pollTime
+			sinceBehindLog += pollTime
+			Sleep(syncPollInterval)
+
+			continue
+		}
+		if err != nil {
+			return err
+		}
+
+		behind := blocksBehind(nodeBlock, headBlock)
+		if behind < blocksBehindWarnThreshold {
+			if polls > 0 {
+				logger.Info("node is synced")
+			} else {
+				// The usual case, which needs no info log
+				logger.Debug(
+					"node is synced",
+					zap.Uint64("currentBlock", nodeBlock),
+					zap.Uint64("highestBlock", headBlock),
+					zap.Uint64("blocksBehind", behind),
+				)
+			}
+
+			return nil
+		}
+
+		if sinceBehindLog >= syncLogInterval {
+			logger.Info(
+				"node is not synced. Waiting for it to sync before starting",
+				zap.Uint64("currentBlock", nodeBlock),
+				zap.Uint64("highestBlock", headBlock),
+				zap.Uint64("blocksBehind", behind),
+			)
+			sinceBehindLog = 0
+		}
+		sinceBehindLog += pollTime
+		sinceNoHeadLog += pollTime
+
+		Sleep(syncPollInterval)
+	}
+}
+
+// Returns how many blocks the node is behind the chain head, 0 when it is ahead of it
+func blocksBehind(nodeBlock, headBlock uint64) uint64 {
+	if headBlock <= nodeBlock {
+		return 0
+	}
+
+	return headBlock - nodeBlock
+}
+
 func fetchSpecVersion(ctx context.Context, providerURL string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, specVersionTimeout)
 	defer cancel()

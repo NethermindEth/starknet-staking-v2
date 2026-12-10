@@ -3,7 +3,10 @@ package validator
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NethermindEth/juno/utils/log"
@@ -34,8 +37,10 @@ var (
 
 type Validator struct {
 	provider *rpc.Provider
-	signer   signerP.Signer
-	logger   log.Logger
+	// Nil when the sync check is disabled
+	chainHead ChainHeadReader
+	signer    signerP.Signer
+	logger    log.Logger
 
 	rewardSigner signerP.RewardSigner
 
@@ -67,6 +72,14 @@ func newValidator(
 	provider, err := NewProvider(ctx, conf.Provider.HTTP, logger)
 	if err != nil {
 		return Validator{}, err
+	}
+
+	var chainHead ChainHeadReader
+	if conf.SyncCheckEnabled() {
+		chainHead, err = waitForSyncedNode(ctx, provider, logger)
+		if err != nil {
+			return Validator{}, err
+		}
 	}
 
 	var signer signerP.Signer
@@ -143,11 +156,44 @@ func newValidator(
 
 	return Validator{
 		provider:     provider,
+		chainHead:    chainHead,
 		signer:       signer,
 		logger:       logger,
 		rewardSigner: rewardSigner,
 		wsProvider:   conf.Provider.WS,
 	}, nil
+}
+
+// Waits for the node to be synced with the chain head reported by the sequencer, and
+// returns the reader of that chain head. It fails on a chain with no known feeder
+// gateway, where the chain head cannot be read
+func waitForSyncedNode(
+	ctx context.Context, provider *rpc.Provider, logger log.Logger,
+) (ChainHeadReader, error) {
+	chainID, err := provider.ChainID(ctx)
+	if err != nil {
+		return nil, markIfTransient(fmt.Errorf("failed to fetch the chain id: %w", err))
+	}
+
+	chainHead := NewChainHeadReader(chainID)
+	if chainHead == nil {
+		return nil, fmt.Errorf(
+			"the sync check is not available for chain id %q (the feeder gateway is known "+
+				"only for %s): disable --sync-check",
+			chainID,
+			strings.Join(slices.Sorted(maps.Keys(feederURLs)), " and "),
+		)
+	}
+
+	logger.Info(
+		"checking that the node is synced with the chain head",
+		zap.Stringer("feederGateway", feederURLs[chainID]),
+	)
+	if err := WaitUntilSynced(ctx, provider, chainHead, logger); err != nil {
+		return nil, markIfTransient(fmt.Errorf("waiting for node to sync: %w", err))
+	}
+
+	return chainHead, nil
 }
 
 func (v *Validator) ChainID(ctx context.Context) string {
@@ -184,6 +230,16 @@ func (v *Validator) Attest(
 	defer wg.Wait()
 	defer close(dispatcher.PrepareAttest)
 
+	// Stopped before waiting for the goroutines, since it only ends with its context
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	defer stopMonitor()
+	// Only with the sync check enabled
+	if v.chainHead != nil {
+		wg.Go(func() {
+			NewSyncMonitor(v.provider, v.chainHead, v.logger, tracer).Run(monitorCtx)
+		})
+	}
+
 	return redactErrorURLs(RunBlockHeaderWatcher(
 		ctx, v.wsProvider, v.logger, v.signer, &dispatcher, maxRetries, wg, tracer,
 	))
@@ -212,6 +268,10 @@ func RunBlockHeaderWatcher[S signerP.Signer](
 			ctx, wsProviderURL, logger,
 		)
 		if err != nil {
+			// A dial failing because the validator is stopping is not retried
+			if ctx.Err() != nil {
+				return nil //nolint:nilerr // Stopping is not a failure of the watcher
+			}
 			if retries.IsZero() {
 				return err
 			}
