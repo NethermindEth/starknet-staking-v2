@@ -17,6 +17,7 @@ import (
 	"github.com/NethermindEth/starknet-staking-v2/validator/metrics"
 	"github.com/NethermindEth/starknet-staking-v2/validator/types"
 	"github.com/NethermindEth/starknet.go/client/rpcerr"
+	"github.com/NethermindEth/starknet.go/rpc"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap/zapcore"
@@ -39,6 +40,7 @@ func TestSyncMonitor(t *testing.T) {
 		behindLine   = "node is behind the chain head. Attestations may be late or missed"
 		caughtUpLine = "node caught up with the chain head"
 		failedLine   = "failed to check if the node is synced"
+		errorField   = "error"
 		chainHead    = 350
 	)
 
@@ -156,7 +158,70 @@ func TestSyncMonitor(t *testing.T) {
 		require.Len(t, entries, 1)
 		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
 		require.Equal(t, failedLine, entries[0].Message)
-		require.Equal(t, map[string]any{"error": "boom"}, entries[0].ContextMap())
+		require.Equal(t, map[string]any{errorField: "boom"}, entries[0].ContextMap())
+	})
+
+	t.Run("Node never answers", func(t *testing.T) {
+		validator.UseSyncNodeTimeout(t, 20*time.Millisecond)
+		head := &fakeChainHead{blocks: []uint64{chainHead}}
+		monitor, provider, tracer, logs := newMonitor(t, head)
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).DoAndReturn(
+			func(ctx context.Context) (*rpc.BlockHashAndNumberOutput, error) {
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			},
+		)
+
+		monitor.Check(hangGuard(t))
+
+		require.Empty(t, tracer.updates)
+		require.Zero(t, head.requests)
+		entries := logs.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+		require.Equal(t, failedLine, entries[0].Message)
+		require.Equal(t, map[string]any{
+			errorField: "no answer from the node after 20ms: context deadline exceeded",
+		}, entries[0].ContextMap())
+	})
+
+	t.Run("Node request fails with the node URL in the error", func(t *testing.T) {
+		const apiKey = "0123456789abcdef0123456789abcdef"
+		head := &fakeChainHead{blocks: []uint64{chainHead}}
+		monitor, provider, _, logs := newMonitor(t, head)
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nil, errors.New(
+			`-32603 The error is not a valid RPC error: Post "http://node/v3/`+apiKey+`": EOF`,
+		))
+
+		monitor.Check(t.Context())
+
+		// The URL of the node can hold an API key, which is not logged
+		entries := logs.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, failedLine, entries[0].Message)
+		require.Equal(t, map[string]any{
+			errorField: `-32603 The error is not a valid RPC error: ` +
+				`Post "http://node/v3/REDACTED": EOF`,
+		}, entries[0].ContextMap())
+	})
+
+	t.Run("Chain head answer with no block", func(t *testing.T) {
+		head := &fakeChainHead{blocks: []uint64{chainHead}, noBlock: true}
+		monitor, provider, tracer, logs := newMonitor(t, head)
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(100), nil)
+
+		monitor.Check(t.Context())
+
+		// Not recorded as a node that is 0 blocks behind
+		require.Empty(t, tracer.updates)
+		entries := logs.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+		require.Equal(t, failedLine, entries[0].Message)
+		require.Equal(t, map[string]any{
+			errorField: "feeder gateway request failed: the answer has no block",
+		}, entries[0].ContextMap())
 	})
 
 	t.Run("Chain head request fails, then works", func(t *testing.T) {
@@ -178,7 +243,7 @@ func TestSyncMonitor(t *testing.T) {
 		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
 		require.Equal(t, failedLine, entries[0].Message)
 		require.Equal(t, map[string]any{
-			"error": `feeder gateway request failed: Get ` +
+			errorField: `feeder gateway request failed: Get ` +
 				`"https://feeder.example/feeder_gateway/get_block?blockNumber=latest": ` +
 				`connection refused`,
 		}, entries[0].ContextMap())
@@ -275,7 +340,7 @@ func TestAttestSyncMonitor(t *testing.T) {
 			},
 			OnWSUpgrade: nil,
 			OnRequest: func(method string, _ []json.RawMessage) {
-				if method == "starknet_blockHashAndNumber" {
+				if method == latestBlockMethod {
 					latestBlockRequests.Add(1)
 				}
 			},

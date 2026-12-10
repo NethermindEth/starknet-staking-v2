@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NethermindEth/juno/core/felt"
 	"github.com/NethermindEth/juno/starknet"
 	"github.com/NethermindEth/juno/utils/log"
 	"github.com/NethermindEth/starknet-staking-v2/mocks"
@@ -26,6 +27,20 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
+
+// The request of the sync check to the node
+const latestBlockMethod = "starknet_blockHashAndNumber"
+
+// A context that ends long after a request of the test is expected to time out, so the
+// test fails instead of hanging when the request is never given up
+func hangGuard(t *testing.T) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+
+	return ctx
+}
 
 func mockNodeWithSpecVersion(t *testing.T, specVersion string) *httptest.Server {
 	t.Helper()
@@ -497,8 +512,11 @@ func TestNewStartupLogs(t *testing.T) {
 // Answers the chain head with the given block numbers, one per request. The last one is
 // repeated once they run out
 type fakeChainHead struct {
-	blocks   []uint64
-	err      error
+	blocks []uint64
+	err    error
+	// Answers with a header with no block in it, as the feeder client does when the
+	// answer is some other JSON object
+	noBlock  bool
 	requests int
 	// Called on every request, when set
 	onRequest func()
@@ -517,9 +535,12 @@ func (f *fakeChainHead) BlockHeader(
 	if f.err != nil {
 		return starknet.BlockHeader{}, f.err
 	}
+	if f.noBlock {
+		return starknet.BlockHeader{Hash: nil, Number: 0}, nil
+	}
 
 	return starknet.BlockHeader{
-		Hash:   nil,
+		Hash:   new(felt.Felt),
 		Number: f.blocks[min(f.requests, len(f.blocks))-1],
 	}, nil
 }
@@ -691,6 +712,96 @@ func TestWaitUntilSynced(t *testing.T) {
 		require.Zero(t, chainHead.requests)
 	})
 
+	t.Run("Node request is given 30s to answer", func(t *testing.T) {
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).DoAndReturn(
+			func(ctx context.Context) (*rpc.BlockHashAndNumberOutput, error) {
+				deadline, ok := ctx.Deadline()
+				assert.True(t, ok)
+				assert.InDelta(t, 30*time.Second, time.Until(deadline), float64(time.Second))
+
+				return nodeBlock(350), nil
+			},
+		)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+
+		err := validator.WaitUntilSynced(
+			t.Context(), provider, chainHead, log.NewNopZapLogger(),
+		)
+
+		require.NoError(t, err)
+	})
+
+	t.Run("Node never answers", func(t *testing.T) {
+		validator.UseSyncNodeTimeout(t, 20*time.Millisecond)
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).DoAndReturn(
+			func(ctx context.Context) (*rpc.BlockHashAndNumberOutput, error) {
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			},
+		)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		sleeps := recordSleeps(t)
+
+		err := validator.WaitUntilSynced(
+			hangGuard(t), provider, chainHead, log.NewNopZapLogger(),
+		)
+
+		require.EqualError(
+			t, err, "no answer from the node after 20ms: context deadline exceeded",
+		)
+		require.NotErrorIs(t, err, validator.ErrChainHead)
+		require.Empty(t, sleeps())
+		require.Zero(t, chainHead.requests)
+	})
+
+	t.Run("Node with no blocks answering at the deadline is not a timeout", func(t *testing.T) {
+		validator.UseSyncNodeTimeout(t, 20*time.Millisecond)
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		gomock.InOrder(
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).DoAndReturn(
+				func(ctx context.Context) (*rpc.BlockHashAndNumberOutput, error) {
+					<-ctx.Done()
+
+					return nil, rpc.ErrNoBlocks
+				},
+			),
+			provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil),
+		)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+		sleeps := recordSleeps(t)
+		logger, buf := newLogger(t)
+
+		err := validator.WaitUntilSynced(hangGuard(t), provider, chainHead, logger)
+
+		require.NoError(t, err)
+		require.Equal(t, []time.Duration{pollInterval}, sleeps())
+		require.Contains(
+			t, buf.String(), `{"currentBlock": 0, "highestBlock": 350, "blocksBehind": 350}`,
+		)
+	})
+
+	t.Run("Node request stopped by the context is not a timeout", func(t *testing.T) {
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		ctx, cancel := context.WithCancel(t.Context())
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).DoAndReturn(
+			func(nodeCtx context.Context) (*rpc.BlockHashAndNumberOutput, error) {
+				cancel()
+				<-nodeCtx.Done()
+
+				return nil, nodeCtx.Err()
+			},
+		)
+		chainHead := &fakeChainHead{blocks: []uint64{350}}
+
+		err := validator.WaitUntilSynced(ctx, provider, chainHead, log.NewNopZapLogger())
+
+		require.EqualError(t, err, "context canceled")
+		require.Zero(t, chainHead.requests)
+	})
+
 	t.Run("Chain head request fails, then answers", func(t *testing.T) {
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
 		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil).Times(2)
@@ -707,6 +818,35 @@ func TestWaitUntilSynced(t *testing.T) {
 		require.Contains(
 			t, logs,
 			noHeadLine+"\t"+`{"error": "feeder gateway request failed: 503 Service Unavailable"}`,
+		)
+		require.NotContains(t, logs, notSyncedLine)
+		require.Greater(t, strings.Index(logs, syncedLine), strings.Index(logs, noHeadLine))
+	})
+
+	t.Run("Chain head answer with no block, then with one", func(t *testing.T) {
+		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
+		// A node at block 0 is not synced with an answer that has no block number
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(0), nil)
+		provider.EXPECT().BlockHashAndNumber(gomock.Any()).Return(nodeBlock(350), nil)
+		chainHead := &fakeChainHead{blocks: []uint64{350}, noBlock: true}
+		sleeps := 0
+		sleep := validator.Sleep
+		validator.Sleep = func(time.Duration) {
+			sleeps++
+			chainHead.noBlock = false
+		}
+		t.Cleanup(func() { validator.Sleep = sleep })
+		logger, buf := newLogger(t)
+
+		err := validator.WaitUntilSynced(t.Context(), provider, chainHead, logger)
+
+		require.NoError(t, err)
+		require.Equal(t, 1, sleeps)
+		require.Equal(t, 2, chainHead.requests)
+		logs := buf.String()
+		require.Contains(
+			t, logs,
+			noHeadLine+"\t"+`{"error": "feeder gateway request failed: the answer has no block"}`,
 		)
 		require.NotContains(t, logs, notSyncedLine)
 		require.Greater(t, strings.Index(logs, syncedLine), strings.Index(logs, noHeadLine))
@@ -886,7 +1026,7 @@ func TestNewSyncCheck(t *testing.T) {
 			var syncRequests atomic.Int64
 			server := validator.MockRPCServer(t, validator.MockRPC{
 				OnRequest: func(method string, _ []json.RawMessage) {
-					if method == "starknet_blockHashAndNumber" {
+					if method == latestBlockMethod {
 						syncRequests.Add(1)
 					}
 				},
@@ -937,6 +1077,65 @@ func TestNewSyncCheck(t *testing.T) {
 				"gateway is known only for SN_MAIN and SN_SEPOLIA): disable --sync-check",
 		)
 		require.NotErrorIs(t, err, validator.ErrTransient)
+	})
+
+	t.Run("Enabled waits for a feeder gateway answer that has a block", func(t *testing.T) {
+		server := validator.MockRPCServer(t, validator.MockRPC{})
+		// The first answer is a JSON object that is not a block
+		var feederRequests atomic.Int64
+		feeder := httptest.NewServer(http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) {
+				body := `{"block_hash": "0x1", "block_number": 100}`
+				if feederRequests.Add(1) == 1 {
+					body = `{"code": "StarknetErrorCode.BLOCK_NOT_FOUND", "message": "not found"}`
+				}
+				_, err := w.Write([]byte(body))
+				assert.NoError(t, err)
+			},
+		))
+		t.Cleanup(feeder.Close)
+		validator.UseFeeder(t, feeder.URL)
+		sleeps := recordSleeps(t)
+		conf := newConfig(server.URL, new(true))
+		logger, buf := newLogger(t)
+
+		_, err := validator.New(t.Context(), &conf, new(config.StarknetConfig), logger)
+
+		require.NoError(t, err)
+		require.Equal(t, []time.Duration{10 * time.Second}, sleeps())
+		require.Equal(t, int64(2), feederRequests.Load())
+		logs := buf.String()
+		noBlockAt := strings.Index(
+			logs, `{"error": "feeder gateway request failed: the answer has no block"}`,
+		)
+		require.GreaterOrEqual(t, noBlockAt, 0)
+		require.Greater(t, strings.Index(logs, "node is synced\n"), noBlockAt)
+	})
+
+	t.Run("Enabled with a node that never answers is a transient failure", func(t *testing.T) {
+		validator.UseSyncNodeTimeout(t, 50*time.Millisecond)
+		release := make(chan struct{})
+		server := validator.MockRPCServer(t, validator.MockRPC{
+			OnRequest: func(method string, _ []json.RawMessage) {
+				if method == latestBlockMethod {
+					<-release
+				}
+			},
+		})
+		// Runs before the server is closed, which waits for its requests to end
+		t.Cleanup(func() { close(release) })
+		validator.UseFeeder(t, server.URL)
+		conf := newConfig(server.URL, new(true))
+
+		_, err := validator.New(
+			hangGuard(t), &conf, new(config.StarknetConfig), log.NewNopZapLogger(),
+		)
+
+		require.ErrorContains(
+			t, err, "waiting for node to sync: no answer from the node after 50ms: ",
+		)
+		// So it is retried like the other startup requests that fail
+		require.ErrorIs(t, err, validator.ErrTransient)
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/NethermindEth/juno/core/felt"
 	"github.com/NethermindEth/starknet-staking-v2/validator/config"
@@ -59,11 +60,6 @@ type MockRPC struct {
 	// are answered by default, since creating an `rpc.Provider` requires them, and so
 	// is `starknet_blockHashAndNumber` (block 100), which the sync check requests
 	Results map[string]string
-	// Block number the feeder gateway answers `get_block` with. The node's default
-	// latest block (100) when zero, which makes the node synced
-	ChainHead uint64
-	// HTTP status the feeder gateway answers with instead, when set
-	FeederStatus int
 	// `starknet_call` results by entry point selector name
 	CallResults map[string]string
 	Errors      map[string]string
@@ -95,8 +91,18 @@ func NoFeeders() {
 	feederURLs = nil
 }
 
+// Makes the sync check wait for an answer of the node for `timeout`, until the test ends
+func UseSyncNodeTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
+
+	previous := syncNodeTimeout
+	syncNodeTimeout = timeout
+	t.Cleanup(func() { syncNodeTimeout = previous })
+}
+
 // Starts a JSON-RPC server answering with the results configured in `mock`, closed on
-// test cleanup. It answers as a feeder gateway as well. Any other request gets a
+// test cleanup. It answers as a feeder gateway as well, with the node's default latest
+// block as the chain head, which makes the node synced. Any other request gets a
 // JSON-RPC error instead of failing the test, since requests from background goroutines
 // can arrive after it ends.
 func MockRPCServer(t *testing.T, mock MockRPC) *httptest.Server {
@@ -131,16 +137,7 @@ func MockRPCServer(t *testing.T, mock MockRPC) *httptest.Server {
 		}
 		// The feeder gateway is the only one queried with GET requests
 		if r.Method == http.MethodGet {
-			if mock.FeederStatus != 0 {
-				w.WriteHeader(mock.FeederStatus)
-
-				return
-			}
-			chainHead := mock.ChainHead
-			if chainHead == 0 {
-				chainHead = mockLatestBlock
-			}
-			_, _ = fmt.Fprintf(w, `{"block_hash": "0x1", "block_number": %d}`, chainHead)
+			_, _ = fmt.Fprintf(w, `{"block_hash": "0x1", "block_number": %d}`, mockLatestBlock)
 
 			return
 		}

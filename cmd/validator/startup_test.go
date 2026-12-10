@@ -246,7 +246,8 @@ func TestStartupRetries(t *testing.T) {
 			name      string
 			fault     nodeFault
 			extraArgs []string
-			// Error of the retries, and whether the sync check ran once they were over
+			// Start of the error each retry logs (any error when empty), and whether the
+			// sync check ran after the last one
 			retriedErr string
 			checked    bool
 		}{
@@ -296,7 +297,12 @@ func TestStartupRetries(t *testing.T) {
 				require.Equal(
 					t, 2, strings.Count(logs, startupRetryLog+"\t"+`{"error": "`+tc.retriedErr),
 				)
-				require.Equal(t, tc.checked, strings.Contains(logs, syncCheckingLog))
+				checkedAt := strings.LastIndex(logs, syncCheckingLog)
+				if tc.checked {
+					require.Greater(t, checkedAt, strings.LastIndex(logs, startupRetryLog))
+				} else {
+					require.Equal(t, -1, checkedAt)
+				}
 			})
 		}
 	})
