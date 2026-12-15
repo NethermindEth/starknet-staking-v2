@@ -310,9 +310,10 @@ func TestDecodeGetStakerInfoV1(t *testing.T) {
 	// Vectors captured from the real Sepolia staking contract.
 	// 'pool_info' and 'unstake_time' are fields of the Staking contract's `get_staker_info_v1` response.
 	validCases := []struct {
-		name           string
-		resp           []string
-		expectedReward string
+		name              string
+		resp              []string
+		expectedReward    string
+		expectedUnstaking bool
 	}{
 		{
 			name: "Not 'unstake_time', with 'pool_info'",
@@ -355,7 +356,8 @@ func TestDecodeGetStakerInfoV1(t *testing.T) {
 				unclaimedNoPool,
 				"0x1",
 			},
-			expectedReward: unclaimedNoPool,
+			expectedReward:    unclaimedNoPool,
+			expectedUnstaking: true,
 		},
 		{
 			name: "Unstaking ('unstake_time' is Some), with 'pool_info'",
@@ -372,7 +374,8 @@ func TestDecodeGetStakerInfoV1(t *testing.T) {
 				"0x2e247acb00a8f39c2d",
 				"0x64",
 			},
-			expectedReward: unclaimedWithPool,
+			expectedReward:    unclaimedWithPool,
+			expectedUnstaking: true,
 		},
 		{
 			name: "Zero unclaimed rewards",
@@ -393,6 +396,7 @@ func TestDecodeGetStakerInfoV1(t *testing.T) {
 				result.unclaimedRewards,
 			)
 			require.Equal(t, *resp[1], result.rewardAddress)
+			require.Equal(t, tc.expectedUnstaking, result.unstaking)
 		})
 	}
 
@@ -481,7 +485,7 @@ func TestFetchStakerInfo(t *testing.T) {
 			1,
 			1,
 		)
-		result, err := rs.fetchStakerInfo(t.Context())
+		result, err := rs.fetchStakerInfo(t.Context(), rpc.WithBlockTag(rpc.BlockTagLatest))
 		require.NoError(t, err)
 		require.Equal(t, *unclaimed, result.unclaimedRewards)
 		require.Equal(
@@ -507,7 +511,7 @@ func TestFetchStakerInfo(t *testing.T) {
 			1,
 			1,
 		)
-		_, err := rs.fetchStakerInfo(t.Context())
+		_, err := rs.fetchStakerInfo(t.Context(), rpc.WithBlockTag(rpc.BlockTagLatest))
 		require.ErrorIs(t, err, callErr)
 	})
 }
@@ -530,10 +534,9 @@ func TestBuildClaimRewardTransaction(t *testing.T) {
 		mockSigner := newMockSigner(t)
 		mockSigner.EXPECT().SignTransaction(gomock.Any(), gomock.Any()).Return(nil, nil)
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		expectBuildClaimTxn(t, provider, felt.NewFromUint64[felt.Felt](5))
 
 		rs := newTestRewardSigner(t, mockSigner, provider, 1, 1)
-		txn, err := rs.buildClaimRewardTransaction(t.Context())
+		txn, err := rs.buildClaimRewardTransaction(t.Context(), felt.NewFromUint64[felt.Felt](5))
 		require.NoError(t, err)
 
 		// Sanity check: the hardcoded selector is the `claim_rewards` one
@@ -558,11 +561,9 @@ func TestBuildClaimRewardTransaction(t *testing.T) {
 		mockSigner.EXPECT().SignTransaction(gomock.Any(), gomock.Any()).Return(nil, nil)
 		nonce := felt.NewFromUint64[felt.Felt](42)
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		// The nonce must be fetched for the reward account
-		expectBuildClaimTxn(t, provider, nonce)
 
 		rs := newTestRewardSigner(t, mockSigner, provider, 1, 1)
-		txn, err := rs.buildClaimRewardTransaction(t.Context())
+		txn, err := rs.buildClaimRewardTransaction(t.Context(), nonce)
 		require.NoError(t, err)
 
 		require.Equal(t, rpc.TransactionTypeInvoke, txn.Type)
@@ -575,25 +576,14 @@ func TestBuildClaimRewardTransaction(t *testing.T) {
 		require.NotNil(t, txn.ResourceBounds)
 	})
 
-	t.Run("Error: nonce fails", func(t *testing.T) {
-		nonceErr := errors.New("nonce error")
-		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		provider.EXPECT().Nonce(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nonceErr)
-
-		rs := newTestRewardSigner(t, newMockSigner(t), provider, 1, 1)
-		_, err := rs.buildClaimRewardTransaction(t.Context())
-		require.ErrorIs(t, err, nonceErr)
-	})
-
 	t.Run("Error: signing fails", func(t *testing.T) {
 		signErr := errors.New("sign error")
 		mockSigner := newMockSigner(t)
 		mockSigner.EXPECT().SignTransaction(gomock.Any(), gomock.Any()).Return(nil, signErr)
 		provider := mocks.NewMockRPCProvider(gomock.NewController(t))
-		expectBuildClaimTxn(t, provider, felt.NewFromUint64[felt.Felt](5))
 
 		rs := newTestRewardSigner(t, mockSigner, provider, 1, 1)
-		_, err := rs.buildClaimRewardTransaction(t.Context())
+		_, err := rs.buildClaimRewardTransaction(t.Context(), felt.NewFromUint64[felt.Felt](5))
 		require.ErrorIs(t, err, signErr)
 	})
 }

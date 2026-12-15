@@ -88,6 +88,13 @@ var _ RewardSigner = (*rewardSigner)(nil)
 type stakerInfo struct {
 	rewardAddress    felt.Felt
 	unclaimedRewards felt.Felt
+	unstaking        bool
+}
+
+// The latest block when a claim starts, and the reward account nonce it is sent with
+type claimStart struct {
+	block uint64
+	nonce *felt.Felt
 }
 
 // Creates a new RewardSigner and verifies that the configured reward account is allowed
@@ -174,7 +181,7 @@ func (rs *rewardSigner) Address() *types.Address {
 
 // Only the staker address or its reward address are allowed to claim the staker rewards
 func (rs *rewardSigner) checkRewardAddress(ctx context.Context) error {
-	info, err := rs.fetchStakerInfo(ctx)
+	info, err := rs.fetchStakerInfo(ctx, rpc.WithBlockTag(rpc.BlockTagLatest))
 	if err != nil {
 		return fmt.Errorf("failed to fetch staker info: %w", err)
 	}
@@ -196,7 +203,11 @@ func (rs *rewardSigner) checkRewardAddress(ctx context.Context) error {
 // Signs a claim transaction, without sending it, so an unreachable external signer
 // is detected at startup instead of when the first claim is due
 func (rs *rewardSigner) checkExternalSigner(ctx context.Context) error {
-	_, err := rs.buildClaimRewardTransaction(ctx)
+	nonce, err := rs.nonce(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get nonce: %w", err)
+	}
+	_, err = rs.buildClaimRewardTransaction(ctx, nonce)
 
 	return err
 }
@@ -232,7 +243,7 @@ func (rs *rewardSigner) claimRewards(ctx context.Context, tracer metrics.Tracer)
 	pref := claimLogPrefix
 	rs.logger.Debug(pref + "starting claim rewards")
 
-	info, err := rs.fetchStakerInfo(ctx)
+	info, err := rs.fetchStakerInfo(ctx, rpc.WithBlockTag(rpc.BlockTagLatest))
 	if err != nil {
 		rs.logger.Error(pref+"failed to get unclaimed rewards amount", zap.Error(err))
 		tracer.RecordRewardClaimFailure()
@@ -260,21 +271,47 @@ func (rs *rewardSigner) claimRewards(ctx context.Context, tracer metrics.Tracer)
 		zap.String("unclaimedRewardsFRI", info.unclaimedRewards.Text(decimalBase)),
 	)
 
-	return rs.sendClaim(ctx, tracer)
+	start := rs.startClaim(ctx, tracer)
+	if start == nil {
+		return nil
+	}
+
+	return rs.sendClaim(ctx, tracer, start)
 }
 
-func (rs *rewardSigner) sendClaim(ctx context.Context, tracer metrics.Tracer) *felt.Felt {
-	pref := claimLogPrefix
-
-	startBlock, err := rs.provider.BlockNumber(ctx)
+// Reads the latest block and the reward account nonce the claim is sent with. Returns
+// nil if any of them can't be read
+func (rs *rewardSigner) startClaim(ctx context.Context, tracer metrics.Tracer) *claimStart {
+	block, err := rs.provider.BlockNumber(ctx)
 	if err != nil {
-		rs.logger.Error(pref+"failed to get the latest block number", zap.Error(err))
+		rs.logger.Error(claimLogPrefix+"failed to get the latest block number", zap.Error(err))
 		tracer.RecordRewardClaimFailure()
 
 		return nil
 	}
 
-	txn, err := rs.buildClaimRewardTransaction(ctx)
+	nonce, err := rs.nonce(ctx)
+	if err != nil {
+		rs.logger.Error(claimLogPrefix+"failed to get the reward account nonce", zap.Error(err))
+		tracer.RecordRewardClaimFailure()
+
+		return nil
+	}
+
+	return &claimStart{block: block, nonce: nonce}
+}
+
+func (rs *rewardSigner) nonce(ctx context.Context) (*felt.Felt, error) {
+	return rs.provider.Nonce(ctx, rpc.WithBlockTag(rpc.BlockTagPreConfirmed), rs.Address().Felt())
+}
+
+func (rs *rewardSigner) sendClaim(
+	ctx context.Context, tracer metrics.Tracer, start *claimStart,
+) *felt.Felt {
+	pref := claimLogPrefix
+	startBlock := start.block
+
+	txn, err := rs.buildClaimRewardTransaction(ctx, start.nonce)
 	if err != nil {
 		rs.logger.Error(pref+"failed to build claim reward transaction", zap.Error(err))
 		tracer.RecordRewardClaimFailure()
@@ -402,7 +439,7 @@ func (rs *rewardSigner) trackClaim(ctx context.Context, hash *felt.Felt, tracer 
 }
 
 func (rs *rewardSigner) refreshUnclaimed(ctx context.Context, tracer metrics.Tracer) {
-	info, err := rs.fetchStakerInfo(ctx)
+	info, err := rs.fetchStakerInfo(ctx, rpc.WithBlockTag(rpc.BlockTagLatest))
 	if err != nil {
 		rs.logger.Warn(
 			claimLogPrefix+"failed to refresh the unclaimed rewards amount after the claim",
@@ -414,14 +451,16 @@ func (rs *rewardSigner) refreshUnclaimed(ctx context.Context, tracer metrics.Tra
 	tracer.UpdateRewardUnclaimed(friToStrkFloor(&info.unclaimedRewards))
 }
 
-func (rs *rewardSigner) fetchStakerInfo(ctx context.Context) (stakerInfo, error) {
+func (rs *rewardSigner) fetchStakerInfo(
+	ctx context.Context, blockID rpc.BlockID,
+) (stakerInfo, error) {
 	functionCall := rpc.FunctionCall{
 		ContractAddress:    rs.signer.ValidationContracts().Staking.Felt(),
 		EntryPointSelector: utils.GetSelectorFromNameFelt(stakerInfoEntrypoint),
 		Calldata:           []*felt.Felt{rs.stakerAddress.Felt()},
 	}
 
-	resp, err := rs.signer.Call(ctx, functionCall, rpc.WithBlockTag(rpc.BlockTagLatest))
+	resp, err := rs.signer.Call(ctx, functionCall, blockID)
 	if err != nil {
 		return stakerInfo{}, contractCallError(stakingContractName, &functionCall, err)
 	}
@@ -475,6 +514,7 @@ func (rs *rewardSigner) decodeGetStakerInfoV1(resp []*felt.Felt) (stakerInfo, er
 	return stakerInfo{
 		rewardAddress:    *resp[stakerInfoRewardAddressIndex],
 		unclaimedRewards: *resp[unclaimedRewardsIndex],
+		unstaking:        isUnstaking,
 	}, nil
 }
 
@@ -517,8 +557,9 @@ func isOptionSome(variant *felt.Felt) (bool, error) {
 	}
 }
 
+// Builds and signs the claim transaction with the given nonce
 func (rs *rewardSigner) buildClaimRewardTransaction(
-	ctx context.Context,
+	ctx context.Context, nonce *felt.Felt,
 ) (rpc.BroadcastInvokeTxnV3, error) {
 	invokeCall := []rpc.InvokeFunctionCall{{
 		ContractAddress: rs.signer.ValidationContracts().Staking.Felt(),
@@ -528,15 +569,6 @@ func (rs *rewardSigner) buildClaimRewardTransaction(
 	call := utils.InvokeFuncCallsToFunctionCalls(invokeCall)
 	calldata := account.FmtCallDataCairo2(call)
 	defaultResources := makeDefaultResources()
-
-	nonce, err := rs.provider.Nonce(
-		ctx,
-		rpc.WithBlockTag(rpc.BlockTagPreConfirmed),
-		rs.Address().Felt(),
-	)
-	if err != nil {
-		return rpc.BroadcastInvokeTxnV3{}, fmt.Errorf("failed to get nonce: %w", err)
-	}
 
 	// Taken from starknet.go `utils.BuildInvokeTxn`. Claiming isn't time-sensitive,
 	// so no tip is paid
@@ -557,7 +589,7 @@ func (rs *rewardSigner) buildClaimRewardTransaction(
 		ProofFacts:            []*felt.Felt{},
 	}
 
-	_, err = rs.signer.SignTransaction(ctx, &claimTransaction)
+	_, err := rs.signer.SignTransaction(ctx, &claimTransaction)
 	if err != nil {
 		return rpc.BroadcastInvokeTxnV3{}, fmt.Errorf("failed to sign transaction: %w", err)
 	}
