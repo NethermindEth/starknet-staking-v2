@@ -28,6 +28,10 @@ type AttestStatus uint8
 
 const maxUnknownStatusPolls = 5
 
+// Number of blocks to wait for a transaction that is known but not included in a block, or
+// for a transaction of another instance that takes our nonce, before replacing it.
+const maxPendingBlocks = 10
+
 const (
 	Iddle AttestStatus = iota
 	Ongoing
@@ -38,6 +42,8 @@ const (
 type AttestTransaction struct {
 	txn   rpc.BroadcastInvokeTxnV3
 	valid bool
+	// If set, the fees are raised as needed to replace a transaction sent with this bid
+	replaces *attestBid
 }
 
 func (t *AttestTransaction) Build(
@@ -77,6 +83,9 @@ func (t *AttestTransaction) Invoke(ctx context.Context, signer signerP.Signer) (
 		)
 	}
 	t.txn.ResourceBounds = utils.FeeEstToResBoundsMap(estimate, constants.FeeEstimationMultiplier)
+	if t.replaces != nil {
+		raiseFees(&t.txn, t.replaces)
+	}
 
 	// patch for making sure txn.Version is correct
 	t.txn.Version = rpc.TransactionV3
@@ -128,7 +137,55 @@ type AttestTracker struct {
 	Status      AttestStatus
 
 	unknownPolls   int
+	pendingPolls   int
 	unresolvedHash felt.Felt
+
+	// The highest bid made so far for the nonce of a pending transaction
+	bid *attestBid
+	// Consecutive attempts rejected because the nonce is taken by a pending transaction
+	nonceTaken int
+}
+
+// isStuck tells if the transaction has not been included in a block for too long.
+func (a *AttestTracker) isStuck() bool {
+	return a.unknownPolls >= maxUnknownStatusPolls || a.pendingPolls >= maxPendingBlocks
+}
+
+// replacePending makes the next attempt replace the pending transaction.
+func (a *AttestTracker) replacePending() {
+	a.Transaction.replaces = a.bid
+}
+
+func (a *AttestTracker) recordSent() {
+	a.bid = bidOf(&a.Transaction.txn)
+	a.nonceTaken = 0
+	a.Transaction.replaces = nil
+}
+
+func (a *AttestTracker) recordNonceTaken() {
+	bid := bidOf(&a.Transaction.txn)
+	if bid == nil {
+		return
+	}
+
+	switch {
+	case a.bid == nil || !a.bid.nonce.Equal(&bid.nonce):
+		// Sent by another instance, or before a restart. Its fees are not known, so start
+		// from our own.
+		a.bid = bid
+		a.nonceTaken = 1
+	case a.Transaction.replaces != nil:
+		// The bid was too low, wait and raise it again.
+		a.bid = bid
+		a.nonceTaken = 0
+	default:
+		a.nonceTaken++
+	}
+
+	a.Transaction.replaces = nil
+	if a.nonceTaken >= maxPendingBlocks {
+		a.replacePending()
+	}
 }
 
 func NewAttestTracker() AttestTracker {
@@ -144,11 +201,16 @@ func (a *AttestTracker) UpdateStatus(
 	signer signerP.Signer,
 	logger log.Logger,
 ) {
-	status, known := trackAttest(ctx, signer, logger, &a.Hash)
+	status, known, included := trackAttest(ctx, signer, logger, &a.Hash)
 	if known {
 		a.unknownPolls = 0
 	} else {
 		a.unknownPolls++
+	}
+	if included {
+		a.pendingPolls = 0
+	} else {
+		a.pendingPolls++
 	}
 	a.setStatus(status)
 }
@@ -173,6 +235,7 @@ func (a *AttestTracker) setStatus(status AttestStatus) {
 	case Failed:
 		a.Hash = felt.Zero
 		a.unknownPolls = 0
+		a.pendingPolls = 0
 	case Iddle:
 		panic("status cannot be change to iddle")
 	default:
@@ -288,14 +351,19 @@ func (d *EventDispatcher[S]) Dispatch(
 			}
 			if d.CurrentAttest.Status == Ongoing {
 				d.CurrentAttest.UpdateStatus(ctx, signer, logger)
-				if d.CurrentAttest.unknownPolls >= maxUnknownStatusPolls {
+				if d.CurrentAttest.isStuck() {
 					logger.Warn(
-						"attest transaction status still unknown. Sending the attestation again",
+						"attest transaction still not in a block. "+
+							"Sending the attestation again to replace it",
 						zap.String("transactionHash", d.CurrentAttest.Hash.String()),
 						zap.Int("blocksUnknown", d.CurrentAttest.unknownPolls),
+						zap.Int("blocksPending", d.CurrentAttest.pendingPolls),
 					)
-					d.CurrentAttest.unresolvedHash = d.CurrentAttest.Hash
+					if d.CurrentAttest.unknownPolls > 0 {
+						d.CurrentAttest.unresolvedHash = d.CurrentAttest.Hash
+					}
 					d.CurrentAttest.setStatus(Failed)
+					d.CurrentAttest.replacePending()
 				}
 				if d.CurrentAttest.Status != Failed {
 					continue
@@ -354,6 +422,9 @@ func (d *EventDispatcher[S]) Dispatch(
 					"failed to attest. Will retry on the next block",
 					zap.Error(redactErrorURLs(err)),
 				)
+				if isNonceTaken(err) {
+					d.CurrentAttest.recordNonceTaken()
+				}
 				d.CurrentAttest.setStatus(Failed)
 
 				continue
@@ -363,6 +434,7 @@ func (d *EventDispatcher[S]) Dispatch(
 				"attest transaction sent", zap.String("transactionHash", resp.Hash.String()),
 			)
 			d.CurrentAttest.Hash = *resp.Hash
+			d.CurrentAttest.recordSent()
 			d.CurrentAttest.setStatus(Ongoing)
 			// Record attestation submission in metrics
 			tracer.RecordAttestationSubmitted()
@@ -414,21 +486,23 @@ func TrackAttest[S signerP.Signer](
 	logger log.Logger,
 	txHash *felt.Felt,
 ) AttestStatus {
-	status, _ := trackAttest(ctx, signer, logger, txHash)
+	status, _, _ := trackAttest(ctx, signer, logger, txHash)
 
 	return status
 }
 
+// trackAttest also returns if the status could be retrieved, and if the transaction is already
+// in a block, pre-confirmed ones included.
 func trackAttest[S signerP.Signer](
 	ctx context.Context,
 	signer S,
 	logger log.Logger,
 	txHash *felt.Felt,
-) (AttestStatus, bool) {
+) (status AttestStatus, known, included bool) {
 	if txHash.IsZero() {
 		logger.Warn("no attest transaction to track. Will retry")
 
-		return Failed, true
+		return Failed, true, true
 	}
 
 	txStatus, err := signer.TransactionStatus(ctx, txHash)
@@ -446,7 +520,7 @@ func trackAttest[S signerP.Signer](
 			)
 		}
 
-		return Ongoing, false
+		return Ongoing, false, false
 	}
 
 	if txStatus.ExecutionStatus == rpc.TxnExecutionStatusREVERTED {
@@ -456,7 +530,7 @@ func trackAttest[S signerP.Signer](
 			zap.String("failureReason", txStatus.FailureReason),
 		)
 
-		return Failed, true
+		return Failed, true, true
 	}
 
 	switch txStatus.FinalityStatus {
@@ -467,7 +541,7 @@ func trackAttest[S signerP.Signer](
 			zap.String("finalityStatus", string(txStatus.FinalityStatus)),
 		)
 
-		return Ongoing, true
+		return Ongoing, true, txStatus.FinalityStatus == rpc.TxnStatusPreConfirmed
 	default:
 		logger.Info(
 			"attest transaction SUCCESSFUL.",
@@ -476,6 +550,6 @@ func trackAttest[S signerP.Signer](
 			zap.String("executionStatus", string(txStatus.ExecutionStatus)),
 		)
 
-		return Successful, true
+		return Successful, true, true
 	}
 }
